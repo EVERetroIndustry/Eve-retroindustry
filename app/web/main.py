@@ -30,6 +30,7 @@ from fastapi.templating import Jinja2Templates
 from app.auth.token_store import (
     ensure_characters_table,
     list_characters,
+    set_character_order,
     has_any_character,
     get_character_row,
     get_valid_token as _get_valid_token_for,
@@ -1474,6 +1475,25 @@ async def api_activate_character(char_id: int):
     resp = JSONResponse({"ok": True})
     resp.set_cookie(ACTIVE_COOKIE, str(char_id), max_age=60 * 60 * 24 * 365, samesite="lax")
     return resp
+
+
+@app.post("/api/characters/order")
+async def api_character_order(request: Request):
+    """Save the order the dashboard cards were dragged into. Every list of
+    characters in the app follows it."""
+    from fastapi.responses import JSONResponse
+    try:
+        body = await request.json()
+        ids = [int(c) for c in body["order"]]
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Expected {\"order\": [character ids]}"},
+                            status_code=400)
+    conn = get_conn()
+    try:
+        set_character_order(conn, ids)
+    finally:
+        conn.close()
+    return {"ok": True}
 
 
 @app.delete("/api/characters/{char_id}")

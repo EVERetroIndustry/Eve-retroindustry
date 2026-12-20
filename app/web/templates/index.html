@@ -105,9 +105,16 @@
 <h6 class="text-muted text-uppercase mb-3" style="font-size:.75rem;letter-spacing:.06em">
   <i class="bi bi-person me-1"></i>Characters
 </h6>
-<div class="row g-3 mb-4">
+<style>
+  .char-grip { cursor: grab; touch-action: none; line-height: 1; font-size: 1rem; text-decoration: none; }
+  .char-grip:hover { color: var(--eve-gold) !important; }
+  .char-dragging { opacity: .55; }
+  .char-dragging .char-grip { cursor: grabbing; }
+  .char-dragging .card { outline: 1px dashed var(--eve-gold); }
+</style>
+<div class="row g-3 mb-4" id="char-cards">
   {% for c in char_cards %}
-  <div class="col-sm-6 col-xl-4">
+  <div class="col-sm-6 col-xl-4 char-col" data-cid="{{ c.char_id }}">
     <div class="card h-100" style="{% if c.is_active %}border-color:var(--eve-gold){% endif %}">
       <div class="card-body p-3">
         <div class="d-flex align-items-center gap-3 mb-3">
@@ -118,6 +125,13 @@
               {{ c.char_name }}
               {% if c.is_active %}
               <span class="badge ms-1" style="font-size:.6rem;background:var(--eve-gold);color:#0d1117">Active</span>
+              {% endif %}
+              {% if char_cards | length > 1 %}
+              <button type="button" class="btn btn-link p-0 ms-auto char-grip text-muted"
+                      title="Drag to move this card. Arrow keys move it too."
+                      aria-label="Move {{ c.char_name }}">
+                <i class="bi bi-grip-vertical"></i>
+              </button>
               {% endif %}
             </div>
             {# corp NAME comes from ESI → filled by loadLive(); id known from cache #}
@@ -487,6 +501,94 @@ async function refreshPortraits(cid) {
   imgs.forEach(img => { img.src = `${base(sizeOf(img))}&t=${t}`; });
 }
 {% endif %}
+
+// Character cards can be dragged into another order by the grip next to the
+// name. Pointer events rather than HTML5 drag and drop: those work the same with
+// a mouse and a finger (the Android WebView's drag and drop does not). The order
+// is saved on the server, so the next render and every character list follow it.
+(function () {
+  const row = document.getElementById('char-cards');
+  if (!row || !row.querySelector('.char-grip')) return;
+  const cols = () => [...row.querySelectorAll(':scope > .char-col')];
+  const orderOf = () => cols().map(c => +c.dataset.cid);
+  let saved = orderOf().join(',');
+
+  // `saved` is what was last sent, set before the answer: a card moved back
+  // while the first save is still on its way must be sent too. A failed save
+  // forgets it, so the next move sends the whole order again.
+  function save() {
+    const order = orderOf(), key = order.join(',');
+    if (key === saved) return;
+    saved = key;
+    fetch('/api/characters/order', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order }),
+    }).then(r => r.json()).then(d => { if (!d.ok) throw new Error(d.error); })
+      .catch(() => { if (saved === key) saved = null; });
+  }
+
+  // Drop the dragged card before or after the card under the pointer, by which
+  // way it is moving through the list: that reads the same in a wrapped grid.
+  function moveOver(col, x, y) {
+    const hit = document.elementFromPoint(x, y);
+    const target = hit && hit.closest('.char-col');
+    if (!target || target === col || target.parentNode !== row) return;
+    const list = cols();
+    if (list.indexOf(target) > list.indexOf(col)) target.after(col);
+    else target.before(col);
+  }
+
+  let drag = null;
+  function edgeScroll() {
+    if (!drag) return;
+    const m = 60, y = drag.y;
+    const dy = y < m ? -(m - y) / 3 : (y > innerHeight - m ? (y - innerHeight + m) / 3 : 0);
+    if (dy) { scrollBy(0, dy); moveOver(drag.col, drag.x, drag.y); }
+    drag.raf = requestAnimationFrame(edgeScroll);
+  }
+
+  row.addEventListener('pointerdown', e => {
+    const grip = e.target.closest('.char-grip');
+    if (!grip || e.button > 0) return;
+    e.preventDefault();
+    const col = grip.closest('.char-col');
+    try { grip.setPointerCapture(e.pointerId); } catch (err) { /* moves still reach the row */ }
+    col.classList.add('char-dragging');
+    drag = { col, grip, x: e.clientX, y: e.clientY, raf: 0 };
+    drag.raf = requestAnimationFrame(edgeScroll);
+  });
+  row.addEventListener('pointermove', e => {
+    if (!drag) return;
+    drag.x = e.clientX; drag.y = e.clientY;
+    moveOver(drag.col, e.clientX, e.clientY);
+  });
+  function end() {
+    if (!drag) return;
+    cancelAnimationFrame(drag.raf);
+    drag.col.classList.remove('char-dragging');
+    drag = null;
+    save();
+  }
+  row.addEventListener('pointerup', end);
+  row.addEventListener('pointercancel', end);
+  row.addEventListener('lostpointercapture', end);
+
+  row.addEventListener('keydown', e => {
+    const grip = e.target.closest('.char-grip');
+    if (!grip) return;
+    const col = grip.closest('.char-col');
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      const prev = col.previousElementSibling;
+      if (prev) prev.before(col);
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      const next = col.nextElementSibling;
+      if (next) next.after(col);
+    } else return;
+    e.preventDefault();
+    grip.focus();
+    save();
+  });
+})();
 
 // Live countdown of remaining training time (per character card).
 (function () {

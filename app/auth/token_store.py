@@ -121,6 +121,11 @@ def ensure_characters_table(conn: sqlite3.Connection) -> None:
             added_at         REAL    NOT NULL
         )
     """)
+    # v0.11.51: the order the user dragged the dashboard cards into. NULL = never
+    # placed, so a character added later lands at the end.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(characters)")}
+    if "sort_order" not in cols:
+        conn.execute("ALTER TABLE characters ADD COLUMN sort_order INTEGER")
     conn.commit()
     _migrate_legacy_json(conn)
 
@@ -176,10 +181,23 @@ def _strip_token_fields(data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def list_characters(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+    """Characters in the user's order (dashboard drag), then by when added."""
     rows = conn.execute(
-        "SELECT character_id, character_name FROM characters ORDER BY added_at ASC"
+        "SELECT character_id, character_name FROM characters"
+        " ORDER BY sort_order IS NULL, sort_order, added_at ASC"
     ).fetchall()
     return [(int(r[0]), r[1]) for r in rows]
+
+
+def set_character_order(conn: sqlite3.Connection, character_ids: list[int]) -> None:
+    """Store the order the user put the characters in. Ids that aren't known are
+    skipped; characters missing from the list go after the listed ones."""
+    known = {int(r[0]) for r in conn.execute("SELECT character_id FROM characters")}
+    order = [cid for cid in dict.fromkeys(int(c) for c in character_ids) if cid in known]
+    conn.execute("UPDATE characters SET sort_order=NULL")
+    conn.executemany("UPDATE characters SET sort_order=? WHERE character_id=?",
+                     [(i, cid) for i, cid in enumerate(order)])
+    conn.commit()
 
 
 def has_any_character(conn: sqlite3.Connection) -> bool:
