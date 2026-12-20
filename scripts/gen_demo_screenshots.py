@@ -23,6 +23,7 @@ background jobs off and every authenticated ESI call stubbed.
 from __future__ import annotations
 import argparse
 import datetime as dt
+import json
 import os
 import shutil
 import sqlite3
@@ -188,16 +189,17 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", help="source eve_cache.db (default: the app's data directory)")
     ap.add_argument("--chars", type=int, default=DEMO_CHARS, help="characters in the demo")
+    ap.add_argument("--only", help="comma-separated shots to retake, e.g. prices,assets")
     args = ap.parse_args()
     src = args.src or (DATA_DB if os.path.exists(DATA_DB) else REPO_DB)
     tmp = tempfile.mkdtemp(prefix="eve-demo-")
     try:
-        _run(src, tmp, args.chars)
+        _run(src, tmp, args.chars, set(filter(None, (args.only or "").split(","))))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run(src: str, tmp: str, n_chars: int) -> None:
+def _run(src: str, tmp: str, n_chars: int, only: set[str]) -> None:
     demo_db = build_demo_db(src, tmp, n_chars)
     print("demo DB built from", "the app data directory" if src == DATA_DB else src)
 
@@ -534,6 +536,13 @@ def _run(src: str, tmp: str, n_chars: int) -> None:
             # The search's suggestion list opens over the table: close it.
             "setTimeout(function(){var b=document.getElementById('price-suggest');"
             "if(b)b.style.display='none';},3000);});</script>")
+        # Amarr and Rens columns off (the browser-side column choice, kept in
+        # localStorage): with all five hubs the prices wrapped onto two lines.
+        hide = {f"{rid}:{m}": False for rid in (10000043, 10000030)
+                for m in ("sell", "buy", "vol", "avail")}
+        prefs = ("<script>localStorage.setItem('priceColPrefs',"
+                 f"JSON.stringify({{cells:{json.dumps(hide)}}}));</script>")
+        html = html.replace("<head>", "<head>" + prefs, 1)
         return HTMLResponse(html.replace("</body>", inject + "</body>"))
 
     cfg = uvicorn.Config(m.app, host="127.0.0.1", port=PORT, log_level="warning")
@@ -561,7 +570,12 @@ def _run(src: str, tmp: str, n_chars: int) -> None:
     }
     HEIGHT = {"assets": 1750}
     VTB = {"assets": 13000, "prices": 12000}
+    unknown = only - set(shots)
+    if unknown:
+        raise SystemExit(f"unknown shot(s): {', '.join(sorted(unknown))}; known: {', '.join(shots)}")
     for name, url in shots.items():
+        if only and name not in only:
+            continue
         out = os.path.join(OUT_DIR, f"{name}.png")
         h = HEIGHT.get(name, 1500)
         vtb = VTB.get(name, 9000)
