@@ -12,9 +12,16 @@ structure is kept so the screenshots look realistic, but every identifying
 value is replaced.
 
 Requirements: the project venv, `chromium`, and ImageMagick (`magick`).
-Usage:  venv/bin/python scripts/gen_demo_screenshots.py
+Usage:  venv/bin/python scripts/gen_demo_screenshots.py [--src PATH] [--chars N]
+
+--src defaults to the app's data directory (where the installed app keeps its
+database), falling back to eve_cache.db in the repo. The source is copied with
+SQLite's backup API, so it is safe while the app is running, and the copy's
+tokens are dropped before anything else happens. The demo server runs with
+background jobs off and every authenticated ESI call stubbed.
 """
 from __future__ import annotations
+import argparse
 import datetime as dt
 import os
 import shutil
@@ -28,7 +35,10 @@ import time
 from fastapi import Request  # module-level so FastAPI can resolve the route annotation
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC_DB = os.path.join(REPO, "eve_cache.db")
+REPO_DB = os.path.join(REPO, "eve_cache.db")
+DATA_DB = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                       "eve-retroindustry", "eve_cache.db")
+DEMO_CHARS = 3        # one row of cards on the dashboard
 
 # Viewport width for the screenshots. The navbar collapses to icon-only as soon as
 # the full labels would overflow (measured: it flips between 1700 and 1800 px), and
@@ -54,10 +64,27 @@ FAKE_WALLETS = [4_812_663_441.22, 1_205_337_910.05, 22_984_110_662.80,
 STATIONS = [60003760, 60008494, 60011866]  # Jita, Amarr, Dodixie (NPC, in SDE)
 
 
-def build_demo_db(dst_dir: str) -> str:
+# Per-character or per-player data the demo has no use for: logs, journals,
+# history, real alliance contracts, names of real players. Dropped so nothing of
+# it can surface on a page that happens to read it.
+PURGE_TABLES = (
+    "wallet_journal", "wallet_journal_meta", "wallet_transactions", "history_meta",
+    "net_worth_history", "industry_jobs_done", "mining_ledger", "client_log_files",
+    "client_log_location", "client_log_mining", "client_mining_sessions",
+    "pi_extractor_cache", "char_active_ship", "corp_assets_denied", "tracked_stations",
+    "alliance_contracts", "alliance_contract_items", "alliance_contract_meta",
+    "contract_sales", "corp_alliance_cache", "party_name_cache", "page_cache",
+)
+NATO = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+        "India", "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa"]
+
+
+def build_demo_db(src_db: str, dst_dir: str, n_chars: int = DEMO_CHARS) -> str:
     out_db = os.path.join(dst_dir, "eve_cache.db")
-    shutil.copy2(SRC_DB, out_db)
+    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True)
     conn = sqlite3.connect(out_db)
+    src.backup(conn)          # consistent copy, WAL included, app may be running
+    src.close()
 
     def cols(t):
         return {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
@@ -67,11 +94,19 @@ def build_demo_db(dst_dir: str) -> str:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (t,)
         ).fetchone() is not None
 
+    order_by = ("sort_order IS NULL, sort_order, added_at" if "sort_order" in cols("characters")
+                else "added_at")
     real = conn.execute(
-        "SELECT character_id, corporation_id FROM characters ORDER BY added_at ASC"
-    ).fetchall()
+        f"SELECT character_id, corporation_id FROM characters ORDER BY {order_by}"
+    ).fetchall()[:n_chars]
     if not real:
         raise SystemExit("no characters in source DB")
+    # The tokens go first: nothing below may run with them in the file.
+    conn.execute("UPDATE characters SET refresh_token='', access_token=NULL")
+    conn.commit()
+    for t in PURGE_TABLES:
+        if has(t):
+            conn.execute(f"DELETE FROM {t}")
 
     fakes = list(FAKE_CHARS)
     while len(fakes) < len(real):
@@ -119,6 +154,12 @@ def build_demo_db(dst_dir: str) -> str:
             else:
                 conn.execute("DELETE FROM corp_assets_cache WHERE rowid=?", (rowid,))
 
+    # Ship and container names are the player's own: replace them.
+    if has("asset_name_cache"):
+        for i, (iid,) in enumerate(conn.execute("SELECT item_id FROM asset_name_cache").fetchall()):
+            conn.execute("UPDATE asset_name_cache SET name=? WHERE item_id=?",
+                         (f"{NATO[i % len(NATO)]} {i // len(NATO) + 1}", iid))
+
     if has("location_name_cache"):
         generic = ["Engineering Complex", "Refinery", "Keepstar", "Fortizar",
                    "Astrahus", "Raitaru", "Azbel", "Sotiyo", "Tatara", "Athanor"]
@@ -131,21 +172,37 @@ def build_demo_db(dst_dir: str) -> str:
 
     # Make every cache "fresh" so pages serve it without an ESI call.
     for t in ("char_assets_cache", "char_blueprints_cache", "char_skills_cache",
-              "char_wallet_cache", "corp_assets_cache", "market_price_cache"):
+              "char_wallet_cache", "corp_assets_cache", "market_price_cache",
+              "hub_price_cache", "station_volume_cache", "price_history_cache",
+              "adjusted_price_cache", "asset_name_cache"):
         if has(t) and "cached_at" in cols(t):
             conn.execute(f"UPDATE {t} SET cached_at=?", (now,))
 
     conn.commit()
+    conn.execute("VACUUM")    # deleted rows (the real tokens) leave the file
     conn.close()
     return out_db
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--src", help="source eve_cache.db (default: the app's data directory)")
+    ap.add_argument("--chars", type=int, default=DEMO_CHARS, help="characters in the demo")
+    args = ap.parse_args()
+    src = args.src or (DATA_DB if os.path.exists(DATA_DB) else REPO_DB)
     tmp = tempfile.mkdtemp(prefix="eve-demo-")
-    demo_db = build_demo_db(tmp)
-    print("demo DB:", demo_db)
+    try:
+        _run(src, tmp, args.chars)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run(src: str, tmp: str, n_chars: int) -> None:
+    demo_db = build_demo_db(src, tmp, n_chars)
+    print("demo DB built from", "the app data directory" if src == DATA_DB else src)
 
     os.environ["EVE_APP_DIR"] = tmp
+    os.environ["EVE_NO_BACKGROUND"] = "1"     # no scheduled ESI refreshes from the demo
     sys.path.insert(0, REPO)
 
     import uvicorn
@@ -188,6 +245,36 @@ def main() -> None:
     m.fetch_location = fake_location
     m.fetch_skill_queue = fake_skill_queue
 
+    # The rest of the dashboard's authenticated calls: corporation membership
+    # (unknown = keep the stored one) and the contracts net worth counts. Its
+    # orders and jobs get the fakes below. The demo token would only earn 401s.
+    async def _unknown_corp(client, cid):
+        return None
+
+    async def _nothing(*_a, **_k):
+        return []
+
+    m._fetch_character_corp = _unknown_corp
+
+    # Custom ship and container names: the (renamed) stored copy only. Asking
+    # ESI with the demo token fails and puts a warning on the Assets page.
+    async def _stored_asset_names(url, token, ids, *_a, **_k):
+        c = sqlite3.connect(demo_db)
+        try:
+            out = {}
+            for j in range(0, len(ids), 500):
+                part = list(ids[j:j + 500])
+                out.update(dict(c.execute(
+                    "SELECT item_id, name FROM asset_name_cache WHERE item_id IN"
+                    f" ({','.join('?' * len(part))})", part)))
+            return out
+        finally:
+            c.close()
+
+    m._fetch_asset_names = _stored_asset_names
+    m.held_api._fetch_contracts = _nothing
+    m.held_api._fetch_contract_items = _nothing
+
     # ── Jobs & Orders are fetched live from ESI (never cached in the DB), so -
     #    like location/skills above - stub the fetchers with a realistic spread. ──
     _c = sqlite3.connect(demo_db)
@@ -220,6 +307,9 @@ def main() -> None:
         return list(JOBS_BY_INDEX.get(order.get(cid, 0), []))
 
     m.jobs_api.fetch_industry_jobs = fake_industry_jobs
+    # Net worth reads jobs too and stores them under the cache the Jobs page
+    # serves first: an empty answer there left the Jobs screenshot empty.
+    m.held_api._fetch_jobs = fake_industry_jobs
 
     def _ord(name, total, remain, price, is_buy, duration, facility):
         return {"type_id": TID[name], "volume_total": total, "volume_remain": remain,
@@ -239,6 +329,7 @@ def main() -> None:
         return list(ORDERS_BY_INDEX.get(order.get(cid, 0), []))
 
     m.orders_api.fetch_orders = fake_orders
+    m.held_api._fetch_orders = fake_orders
 
     # ── PI colonies (live from ESI; scope-gated) - stubbed for the screenshot.
     #    Real planet/system ids so /universe/names resolves "Jita IV" etc. ──
@@ -373,7 +464,7 @@ def main() -> None:
                 " issuer_name, issuer_corp_name, for_corp)"
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (cid, ALLY, 98000001, kind, "outstanding", price, rew, coll, 0, vol,
-                 "2026-08-18T09:00:00Z", "2026-09-14T09:00:00Z", 0, title,
+                 _iso(dt.timedelta(days=-2)), _iso(dt.timedelta(days=25)), 0, title,
                  60003760, 0, where, "", 2100000000 + cid, 98000002, issuer, corp, 0))
             if tid:
                 c.execute("INSERT INTO alliance_contract_items (contract_id, type_id,"
@@ -439,7 +530,10 @@ def main() -> None:
             "<script>addEventListener('load',function(){setTimeout(function(){"
             "var s=document.getElementById('price-search');"
             "if(s){s.value='Battleship';s.dispatchEvent(new Event('input',{bubbles:true}));}"
-            "},500);});</script>")
+            "},500);"
+            # The search's suggestion list opens over the table: close it.
+            "setTimeout(function(){var b=document.getElementById('price-suggest');"
+            "if(b)b.style.display='none';},3000);});</script>")
         return HTMLResponse(html.replace("</body>", inject + "</body>"))
 
     cfg = uvicorn.Config(m.app, host="127.0.0.1", port=PORT, log_level="warning")
@@ -491,7 +585,6 @@ def main() -> None:
                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("wrote", out)
 
-    shutil.rmtree(tmp, ignore_errors=True)
     print("done")
 
 
